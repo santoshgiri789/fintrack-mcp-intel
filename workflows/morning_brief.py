@@ -11,7 +11,7 @@ Data sources:
 Output: A markdown string with 4 required sections (see task description).
 """
 from __future__ import annotations
-import time
+import json
 
 from mcp import github_tools, db_tools
 from workflows.base import BaseWorkflow
@@ -21,28 +21,33 @@ class MorningBriefWorkflow(BaseWorkflow):
     name = "morning_brief"
 
     def execute(self) -> str:
-        """
-        TASK 3: Implement this method.
+        repo = self.config.GITHUB_REPO
 
-        Steps:
-          1. Call github_tools.get_open_prs(self.mcp, self.config.GITHUB_REPO)
-          2. Call github_tools.get_priority_issues(self.mcp, self.config.GITHUB_REPO)
-          3. Call db_tools.get_overnight_alerts()
-          4. Load the prompt template with self._load_prompt("morning_brief.txt")
-          5. Inject the data into the prompt (replace placeholders or format inline)
-          6. Call self.mcp.ask(prompt) to get Claude's formatted response
-          7. Return the response string
+        # 1–3. Gather the three data sources (each returns [] on failure,
+        #      so the brief degrades gracefully instead of crashing).
+        prs = github_tools.get_open_prs(self.mcp, repo)
+        issues = github_tools.get_priority_issues(self.mcp, repo)
+        alerts = db_tools.get_overnight_alerts()
 
-        The returned string must contain these exact section headers:
-            ## PRs_NEEDING_REVIEW
-            ## OPEN_P0_P1
-            ## OVERNIGHT_DB_ALERTS
-            ## ACTION_ITEMS
+        # 4. Load the prompt template.
+        template = self._load_prompt("morning_brief.txt")
 
-        If a data source returns an empty list, include the section header with:
-            "No data returned from [source_name]"
+        # 5. Inject the data. We use .replace() rather than str.format()
+        #    because the template contains literal {braces} in its JSON
+        #    examples, which would confuse format().
+        prompt = (
+            template
+            .replace("{{PRS_DATA}}", self._format_block(prs, "github_pull_requests"))
+            .replace("{{ISSUES_DATA}}", self._format_block(issues, "github_issues"))
+            .replace("{{ALERTS_DATA}}", self._format_block(alerts, "get_overnight_alerts"))
+        )
 
-        Returns:
-            str: The formatted markdown brief.
-        """
-        raise NotImplementedError("Task 3: implement MorningBriefWorkflow.execute()")
+        # 6–7. Ask Claude to compose the brief and return it.
+        return self.mcp.ask(prompt)
+
+    @staticmethod
+    def _format_block(data: list[dict], source_name: str) -> str:
+        """Render a data source as JSON, or an explicit no-data marker."""
+        if not data:
+            return f"NO_DATA (source: {source_name})"
+        return json.dumps(data, indent=2)

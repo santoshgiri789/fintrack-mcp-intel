@@ -53,8 +53,6 @@ class AuditLogger:
         """
         Write one audit log entry.
 
-        TASK 1: Implement this method.
-
         Args:
             workflow:    Name of the workflow making the call (e.g. 'morning_brief')
             tool:        MCP tool name (e.g. 'github_issues')
@@ -62,20 +60,32 @@ class AuditLogger:
             status:      'success' or 'error'
             duration_ms: Wall-clock milliseconds the tool call took
         """
-        # TODO: Build the log entry dict with all required fields.
-        #       Hash tool_input with SHA-256 — store the hex digest, not the raw value.
-        #       Create the log directory if it doesn't exist.
-        #       Append the entry as a JSON line to self.log_path.
-        #       If any I/O error occurs: print a warning to sys.stderr and return — do NOT raise.
-        raise NotImplementedError("Task 1: implement AuditLogger.log()")
+        try:
+            entry = {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "workflow": workflow,
+                "tool": tool,
+                "input_hash": self._hash_input(tool_input),
+                "status": status,
+                "duration_ms": int(duration_ms),
+            }
+            # Create ~/.fintrack/ if it doesn't exist yet.
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            # Append one JSON object per line (JSONL format).
+            with self.log_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(entry) + "\n")
+        except OSError as exc:
+            # Logging must never take down the workflow itself.
+            print(f"[audit] WARNING: could not write audit log: {exc}", file=sys.stderr)
 
     @staticmethod
     def _hash_input(tool_input: dict) -> str:
         """Return the SHA-256 hex digest of the JSON-serialised input."""
-        # TODO: Implement this.
-        #       Serialise tool_input to a JSON string (sorted keys for determinism),
-        #       encode to bytes, and return the SHA-256 hex digest.
-        raise NotImplementedError("Task 1: implement _hash_input()")
+        # sort_keys=True → the same dict always produces the same string,
+        # regardless of key order, so the hash is deterministic.
+        # default=str → non-JSON values (e.g. datetimes) don't crash the hasher.
+        serialised = json.dumps(tool_input, sort_keys=True, default=str)
+        return hashlib.sha256(serialised.encode("utf-8")).hexdigest()
 
     def recent(self, n: int = 20) -> list[dict]:
         """Return the last n log entries as a list of dicts."""

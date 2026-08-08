@@ -7,6 +7,7 @@ gracefully (returning [] on failure), and logs every call via AuditLogger.
 The caller (workflow code) should never see an exception from this module.
 """
 from __future__ import annotations
+import sys
 import time
 from datetime import datetime, timezone, timedelta
 from typing import TYPE_CHECKING
@@ -20,34 +21,64 @@ if TYPE_CHECKING:
 _audit = AuditLogger()
 
 
+def _parse_ts(value: str | None) -> datetime | None:
+    """Parse an ISO 8601 timestamp like '2026-04-18T10:00:00Z' into a datetime."""
+    if not value:
+        return None
+    try:
+        # fromisoformat doesn't accept a trailing 'Z' on older Pythons — normalise it.
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _days_since(created_at: str | None) -> int:
+    """How many whole days ago the given ISO timestamp was."""
+    created = _parse_ts(created_at)
+    if created is None:
+        return 0
+    return max(0, (datetime.now(timezone.utc) - created).days)
+
+
 def get_open_prs(mcp: "MCPClient", repo: str, min_age_days: int = 1) -> list[dict]:
     """
     Fetch open, non-draft pull requests older than min_age_days.
 
-    TASK 2: Implement this function.
-
-    Args:
-        mcp:          The MCPClient context (use mcp.call())
-        repo:         GitHub repo in 'owner/repo' format
-        min_age_days: Only return PRs open for at least this many days
-
-    Returns:
-        List of dicts, each with:
-            number       (int)   PR number
-            title        (str)   PR title
-            author       (str)   GitHub username of author
-            days_open    (int)   How many days the PR has been open
-            review_count (int)   Number of reviews already submitted
-
-        Returns [] on any error (log the error first).
-
-    Hint:
-        - Call mcp.call("github_pull_requests", {"repo": repo, "state": "open"})
-        - Filter out draft PRs from the result
-        - Calculate days_open from the 'created_at' timestamp in the response
-        - Log the call with _audit.log() after it completes
+    Returns a list of dicts with: number, title, author, days_open, review_count.
+    Returns [] on any error (after logging it).
     """
-    raise NotImplementedError("Task 2: implement get_open_prs()")
+    tool_input = {"repo": repo, "state": "open"}
+    start = time.perf_counter()
+    try:
+        raw = mcp.call("github_pull_requests", tool_input)
+        duration_ms = int((time.perf_counter() - start) * 1000)
+
+        prs = raw.get("pull_requests", []) if isinstance(raw, dict) else []
+        result: list[dict] = []
+        for pr in prs:
+            if pr.get("draft"):
+                continue  # drafts are not ready for review
+            days_open = _days_since(pr.get("created_at"))
+            if days_open < min_age_days:
+                continue  # too fresh — give the author a day
+            result.append({
+                "number": pr.get("number"),
+                "title": pr.get("title", ""),
+                "author": (pr.get("user") or {}).get("login", "unknown"),
+                "days_open": days_open,
+                "review_count": len(pr.get("reviews") or []),
+            })
+
+        _audit.log(workflow="github_tools", tool="github_pull_requests",
+                   tool_input=tool_input, status="success", duration_ms=duration_ms)
+        return result
+
+    except Exception as exc:
+        duration_ms = int((time.perf_counter() - start) * 1000)
+        _audit.log(workflow="github_tools", tool="github_pull_requests",
+                   tool_input=tool_input, status="error", duration_ms=duration_ms)
+        print(f"[github_tools] WARNING: get_open_prs failed: {exc}", file=sys.stderr)
+        return []
 
 
 def get_priority_issues(
@@ -58,27 +89,52 @@ def get_priority_issues(
     """
     Fetch open issues matching any of the given labels.
 
-    TASK 2: Implement this function.
-
-    Args:
-        mcp:    The MCPClient context
-        repo:   GitHub repo in 'owner/repo' format
-        labels: List of label names to filter by (default: ['P0', 'P1'])
-
-    Returns:
-        List of dicts, each with:
-            number   (int)  Issue number
-            title    (str)  Issue title
-            priority (str)  'P0' or 'P1' (extracted from labels)
-            assignee (str)  GitHub username, or 'unassigned'
-            days_open (int) How many days the issue has been open
-
-        Sorted by priority (P0 first), then by days_open descending.
-        Returns [] on any error.
+    Returns a list of dicts with: number, title, priority, assignee, days_open.
+    Sorted by priority (P0 first), then by days_open descending.
+    Returns [] on any error.
     """
     if labels is None:
         labels = ["P0", "P1"]
-    raise NotImplementedError("Task 2: implement get_priority_issues()")
+
+    tool_input = {"repo": repo, "state": "open", "labels": labels}
+    start = time.perf_counter()
+    try:
+        raw = mcp.call("github_issues", tool_input)
+        duration_ms = int((time.perf_counter() - start) * 1000)
+
+        issues = raw.get("issues", []) if isinstance(raw, dict) else []
+        result: list[dict] = []
+        for issue in issues:
+            issue_labels = [l.get("name") for l in (issue.get("labels") or [])]
+            # The issue's priority = the first requested label it carries.
+            priority = next((lb for lb in labels if lb in issue_labels), None)
+            if priority is None:
+                continue  # doesn't match any requested label
+            assignee = issue.get("assignee")
+            result.append({
+                "number": issue.get("number"),
+                "title": issue.get("title", ""),
+                "priority": priority,
+                "assignee": (assignee or {}).get("login", "unassigned")
+                            if assignee else "unassigned",
+                "days_open": _days_since(issue.get("created_at")),
+            })
+
+        # Sort: requested label order first (P0 before P1), oldest first within same priority.
+        label_rank = {label: i for i, label in enumerate(labels)}
+        result.sort(key=lambda x: (label_rank.get(x["priority"], len(labels)),
+                                   -x["days_open"]))
+
+        _audit.log(workflow="github_tools", tool="github_issues",
+                   tool_input=tool_input, status="success", duration_ms=duration_ms)
+        return result
+
+    except Exception as exc:
+        duration_ms = int((time.perf_counter() - start) * 1000)
+        _audit.log(workflow="github_tools", tool="github_issues",
+                   tool_input=tool_input, status="error", duration_ms=duration_ms)
+        print(f"[github_tools] WARNING: get_priority_issues failed: {exc}", file=sys.stderr)
+        return []
 
 
 def search_recent_commits(
@@ -90,26 +146,40 @@ def search_recent_commits(
     """
     Find commits touching files under services/{service}/ in the last N hours.
 
-    TASK 2: Implement this function.
-
-    Args:
-        mcp:     The MCPClient context
-        repo:    GitHub repo in 'owner/repo' format
-        service: Service name (e.g. 'payments' → looks in services/payments/)
-        hours:   How many hours back to search
-
-    Returns:
-        List of dicts, each with:
-            sha_short     (str)  First 7 chars of commit SHA
-            author        (str)  GitHub username
-            message       (str)  First line of commit message
-            timestamp     (str)  ISO 8601 UTC timestamp
-            files_changed (int)  Number of files changed in the commit
-
-        Returns [] on any error.
-
-    Hint:
-        - Use mcp.call("github_commits", {"repo": repo, "path": f"services/{service}/"})
-        - Filter by timestamp to only return commits within the last N hours
+    Returns a list of dicts with: sha_short, author, message, timestamp, files_changed.
+    Returns [] on any error.
     """
-    raise NotImplementedError("Task 2: implement search_recent_commits()")
+    tool_input = {"repo": repo, "path": f"services/{service}/"}
+    start = time.perf_counter()
+    try:
+        raw = mcp.call("github_commits", tool_input)
+        duration_ms = int((time.perf_counter() - start) * 1000)
+
+        commits = raw.get("commits", []) if isinstance(raw, dict) else []
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+        result: list[dict] = []
+        for c in commits:
+            commit_meta = c.get("commit") or {}
+            ts_str = (commit_meta.get("author") or {}).get("date")
+            ts = _parse_ts(ts_str)
+            if ts is None or ts < cutoff:
+                continue  # outside the time window
+            message = (commit_meta.get("message") or "").split("\n")[0]
+            result.append({
+                "sha_short": (c.get("sha") or "")[:7],
+                "author": (c.get("author") or {}).get("login", "unknown"),
+                "message": message,
+                "timestamp": ts_str,
+                "files_changed": len(c.get("files") or []),
+            })
+
+        _audit.log(workflow="github_tools", tool="github_commits",
+                   tool_input=tool_input, status="success", duration_ms=duration_ms)
+        return result
+
+    except Exception as exc:
+        duration_ms = int((time.perf_counter() - start) * 1000)
+        _audit.log(workflow="github_tools", tool="github_commits",
+                   tool_input=tool_input, status="error", duration_ms=duration_ms)
+        print(f"[github_tools] WARNING: search_recent_commits failed: {exc}", file=sys.stderr)
+        return []

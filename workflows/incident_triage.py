@@ -8,7 +8,7 @@ Output: A JSON dict matching the IncidentReport schema below.
 """
 from __future__ import annotations
 import json
-import time
+import sys
 from typing import TypedDict
 
 from mcp import github_tools, db_tools
@@ -37,34 +37,95 @@ ESCALATE_FALLBACK: IncidentReport = {
     "escalate":             True,
 }
 
+REQUIRED_KEYS = [
+    "service", "error_rate_now", "error_rate_30min_avg",
+    "likely_cause", "recent_deploys", "recommended_action", "escalate",
+]
+
 
 class IncidentTriageWorkflow(BaseWorkflow):
     name = "incident_triage"
 
     def execute(self, service_name: str = "payments") -> IncidentReport:
-        """
-        TASK 4: Implement this method.
+        repo = self.config.GITHUB_REPO
 
-        Steps:
-          1. Call db_tools.get_error_rate(service_name, window_minutes=30)
-          2. Call github_tools.search_recent_commits(self.mcp, self.config.GITHUB_REPO, service_name, hours=4)
-          3. Call github_tools.get_priority_issues(self.mcp, self.config.GITHUB_REPO, labels=["bug", service_name])
-          4. Call db_tools.get_error_rate(service_name, window_minutes=5)  ← current snapshot
-          5. Load prompt with self._load_prompt("incident_triage.txt")
-          6. Inject all data into the prompt
-          7. Call self.mcp.ask(prompt)
-          8. Parse the response as JSON into an IncidentReport dict
-          9. Return the dict
+        # 1. Error rate averaged over the last 30 minutes.
+        rate_30 = self._safe(lambda: db_tools.get_error_rate(service_name, window_minutes=30),
+                             "db_tools.get_error_rate(30min)", default={})
 
-        Error handling:
-          - If any MCP call raises an exception: log to stderr, use empty data, continue
-          - If Claude returns invalid JSON: log raw response to stderr, return ESCALATE_FALLBACK
-            with service=service_name set
+        # 2. Commits touching this service in the last 4 hours.
+        commits = self._safe(lambda: github_tools.search_recent_commits(
+                                 self.mcp, repo, service_name, hours=4),
+                             "github_tools.search_recent_commits", default=[])
 
-        Args:
-            service_name: The microservice being investigated (e.g. 'payments')
+        # 3. Open bug issues labelled for this service.
+        bugs = self._safe(lambda: github_tools.get_priority_issues(
+                              self.mcp, repo, labels=["bug", service_name]),
+                          "github_tools.get_priority_issues", default=[])
 
-        Returns:
-            IncidentReport dict.
-        """
-        raise NotImplementedError("Task 4: implement IncidentTriageWorkflow.execute()")
+        # 4. Current snapshot — last 5 minutes. By now Claude will also see
+        #    the commits, so it can correlate a spike with a specific deploy.
+        rate_now = self._safe(lambda: db_tools.get_error_rate(service_name, window_minutes=5),
+                              "db_tools.get_error_rate(5min)", default={})
+
+        # 5–6. Load the prompt template and inject the data.
+        template = self._load_prompt("incident_triage.txt")
+        prompt = (
+            template
+            .replace("{{SERVICE_NAME}}", service_name)
+            .replace("{{ERROR_RATE_30MIN}}", json.dumps(rate_30, indent=2))
+            .replace("{{ERROR_RATE_NOW}}", json.dumps(rate_now, indent=2))
+            .replace("{{RECENT_COMMITS}}", json.dumps(commits, indent=2))
+            .replace("{{OPEN_BUGS}}", json.dumps(bugs, indent=2))
+        )
+
+        # 7. Ask Claude for the triage verdict.
+        response = self.mcp.ask(prompt)
+
+        # 8–9. Parse strictly; anything malformed → fail safe.
+        report = self._parse_report(response, service_name)
+        return report
+
+    # ── helpers ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _safe(fn, label: str, default):
+        """Run one MCP/data call; on any exception log to stderr and continue."""
+        try:
+            return fn()
+        except Exception as exc:
+            print(f"[incident_triage] WARNING: {label} failed: {exc}", file=sys.stderr)
+            return default
+
+    @staticmethod
+    def _parse_report(response: str, service_name: str) -> IncidentReport:
+        """Parse Claude's response into an IncidentReport, or fail safe."""
+        text = (response or "").strip()
+
+        # Claude sometimes wraps JSON in markdown fences despite instructions —
+        # strip them before parsing.
+        if text.startswith("```"):
+            text = text.strip("`")
+            if text.lower().startswith("json"):
+                text = text[4:]
+            text = text.strip()
+
+        try:
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError(f"Expected JSON object, got {type(data).__name__}")
+            missing = [k for k in REQUIRED_KEYS if k not in data]
+            if missing:
+                raise ValueError(f"Missing required keys: {missing}")
+            # Normalise numeric types (Claude may emit ints where floats expected).
+            data["error_rate_now"] = float(data["error_rate_now"])
+            data["error_rate_30min_avg"] = float(data["error_rate_30min_avg"])
+            data["escalate"] = bool(data["escalate"])
+            return data  # type: ignore[return-value]
+        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+            print(f"[incident_triage] ERROR: could not parse Claude response as "
+                  f"IncidentReport: {exc}", file=sys.stderr)
+            print(f"[incident_triage] Raw response was:\n{response}", file=sys.stderr)
+            fallback = dict(ESCALATE_FALLBACK)
+            fallback["service"] = service_name
+            return fallback  # type: ignore[return-value]
